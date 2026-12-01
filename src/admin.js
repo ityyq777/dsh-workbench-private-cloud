@@ -2,6 +2,7 @@
 // 服务运行中由 /v1/admin/clear 调用，CLI 在服务停止时直接打开同一个库调用，行为完全一致。
 import { mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
+import { newId } from "./util.js";
 
 /** 界面与接口共用的确认词；CLI 的 --yes 也复用它，避免三处各写一份。 */
 export const CLEAR_CONFIRM = "清空云端数据";
@@ -32,6 +33,9 @@ export function clearAllData(db, dataDir, now = () => Date.now()) {
     // 实例身份保留：健康检查、概览页的 server_name 与后续设备的登录都依赖它。
     db.prepare("DELETE FROM meta WHERE k <> 'instance_id'").run();
     db.prepare("INSERT INTO meta(k, v) VALUES('last_clear_at', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(String(now()));
+    // 数据代次：宿主据它判断「云端已被清空」，从而把本机同步位点清零重新全量上传；
+    // 不清空的话，云端是空的、宿主却以为早已同步完，历史数据永远补不回去。
+    db.prepare("INSERT INTO meta(k, v) VALUES('data_epoch', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(newId());
     try {
       db.exec("DELETE FROM sqlite_sequence");
     } catch {

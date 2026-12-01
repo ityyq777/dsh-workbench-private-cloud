@@ -2,6 +2,7 @@
 // 单用户模型：所有表不再带 user_id，只有一份“主人”数据。
 import { ApiError, badRequest } from "./http.js";
 import { canonical, canonicalSize, newId } from "./util.js";
+import { ensureMeta } from "./db.js";
 
 const TABLE_RE = /^[a-z][a-z0-9_]{1,63}$/;
 const MAX_PUSH_ITEMS = 500;
@@ -97,8 +98,9 @@ export function createSync({ db, config, now = () => Date.now(), applyFileRef = 
       for (const row of db.prepare("SELECT table_name, version, mode FROM sync_table_state ORDER BY table_name").all()) {
         tables[String(row.table_name)] = { version: Number(row.version), mode: row.mode === "tree" ? "tree" : "row" };
       }
+      const dataEpoch = ensureMeta(db, "data_epoch", () => newId());
       db.exec("COMMIT");
-      return { ok: true, session_id: sessionId, server_time: ts, expires_at: expiresAt, tables };
+      return { ok: true, session_id: sessionId, server_time: ts, expires_at: expiresAt, tables, data_epoch: dataEpoch };
     } catch (e) {
       try {
         db.exec("ROLLBACK");

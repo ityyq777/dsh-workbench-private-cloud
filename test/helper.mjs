@@ -59,5 +59,5 @@ export async function call(base, method, route, { body, token = SECRET, headers 
 export async function openSession(base, deviceId = "device-a", extra = {}) {
   const res = await call(base, "POST", "/v1/sync/open", { body: { protocol: 2, device_id: deviceId, ...extra } });
   if (res.status !== 200) throw new Error("open 失败：" + res.status + " " + JSON.stringify(res.json));
-  return { session_id: res.json.session_id, device_id: deviceId, expires_at: res.json.expires_at };
+  return { session_id: res.json.session_id, device_id: deviceId, expires_at: res.json.expires_at, data_epoch: res.json.data_epoch };
 }
