@@ -231,13 +231,16 @@ export function createSync({ db, config, now = () => Date.now(), applyFileRef = 
           results.push({ table_name: table, row_id: rowId, status: "stale", current: parsePayload(currentRow) });
           continue;
         }
+        if (curUpdated === updatedAt && canonicalPayload === currentRow.payload) {
+          results.push({ table_name: table, row_id: rowId, status: "equal", current: parsePayload(currentRow) });
+          continue;
+        }
+        // 同一 updated_at 但内容不同：两份副本属于同一次逻辑写入，云端这份可能缺列
+        // （历史上由旧版本、半行 payload 写入）。保留缺列的那份会让宿主每轮都判一次冲突，
+        // 所以这里按「以本次推送为准」覆盖，收敛到更完整的一行；时间戳仍是唯一权威。
         if (curUpdated === updatedAt) {
-          results.push({
-            table_name: table,
-            row_id: rowId,
-            status: canonicalPayload === currentRow.payload ? "equal" : "stale",
-            current: parsePayload(currentRow),
-          });
+          accepted.push({ table, rowId, op, payload, canonicalPayload, updatedAt });
+          results.push({ table_name: table, row_id: rowId, status: "accepted", current: null });
           continue;
         }
       }

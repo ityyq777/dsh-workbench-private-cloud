@@ -133,9 +133,9 @@ test("push 按 updated_at 做 LWW：accepted / stale / equal / invalid", async (
     assert.equal(stale.json.results[0].status, "stale");
     assert.equal(stale.json.results[0].current.title, "第一条");
 
+    // 同一 updated_at 但内容不同：按本次推送覆盖（云端那份可能是旧版本写的缺列副本）
     const sameTimeDifferent = await push([change("note", "n1", 1000, { payload: { title: "改过" } })]);
-    assert.equal(sameTimeDifferent.json.results[0].status, "stale");
-    assert.equal(sameTimeDifferent.json.results[0].current.title, "第一条");
+    assert.equal(sameTimeDifferent.json.results[0].status, "accepted");
 
     const newer = await push([change("note", "n1", 2000, { payload: { title: "第二条" } })]);
     assert.equal(newer.json.results[0].status, "accepted");
