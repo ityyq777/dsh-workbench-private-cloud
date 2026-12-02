@@ -16,7 +16,7 @@ test("健康检查不需要密钥，且不泄露密钥", async () => {
   assert.equal(res.status, 200);
   assert.equal(res.json.ok, true);
   assert.equal(res.json.mode, "private");
-  assert.equal(res.json.protocol, 2);
+  assert.equal(res.json.protocol, 3);
   assert.ok(!JSON.stringify(res.json).includes(SECRET));
 });
 

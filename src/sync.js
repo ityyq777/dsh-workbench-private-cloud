@@ -4,7 +4,7 @@
 import { ApiError, badRequest } from "./http.js";
 import { canonical, newId } from "./util.js";
 
-const PROTOCOL = 3;
+export const PROTOCOL = 3;
 const TABLE_RE = /^[a-z][a-z0-9_]{1,63}$/;
 const MAX_PUSH_ITEMS = 500;
 const MAX_PAYLOAD_BYTES = 1024 * 1024;

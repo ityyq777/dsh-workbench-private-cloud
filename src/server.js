@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { createAuth } from "./auth.js";
 import { ensureMeta } from "./db.js";
 import { createFiles } from "./files.js";
-import { createSync } from "./sync.js";
+import { createSync, PROTOCOL } from "./sync.js";
 import { ApiError, readJson, sendError, sendJson } from "./http.js";
 import { newId } from "./util.js";
 import { buildStats } from "./stats.js";
@@ -34,7 +34,7 @@ export function createApp({ db, config, log = () => {} }) {
       service: "dsh-workbench-private-cloud",
       mode: "private",
       version: VERSION,
-      protocol: 2,
+      protocol: PROTOCOL,
       server_name: config.serverName,
       auth_required: true,
       time: Date.now(),
@@ -48,7 +48,7 @@ export function createApp({ db, config, log = () => {} }) {
       .map((row) => ({ id: row.id, name: row.name ?? null, last_sync_at: row.last_sync_at === null ? null : Number(row.last_sync_at) }));
     return {
       ok: true,
-      protocol: 2,
+      protocol: PROTOCOL,
       user: { id: "private-owner", name: config.serverName, email: null },
       devices,
       quota: files.quota(),
