@@ -48,12 +48,10 @@ test("同步 file 行建立引用后可以下载、支持 Range 与 HEAD", async
     body: {
       session_id: sid,
       device_id: "files-a",
-      client_epoch: "epoch-files",
       changes: [
         {
           table_name: "file",
           row_id: "file-1",
-          client_seq: 1,
           op: "upsert",
           updated_at: 4000,
           payload: { id: "file-1", sha256: sha, name: "说明.txt", size: Buffer.byteLength(bodyText), mime: "text/plain", updated_at: 4000 },

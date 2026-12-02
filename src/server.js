@@ -131,7 +131,7 @@ export function createApp({ db, config, log = () => {} }) {
     if (p.startsWith("/v1/sync/") && m === "POST") {
       const action = p.slice("/v1/sync/".length);
       const body = await readJson(req, 16 * 1024 * 1024);
-      const handlers = { open: sync.open, push: sync.push, pull: sync.pull, snapshot: sync.snapshot, full: sync.full, close: sync.close };
+      const handlers = { open: sync.open, summary: sync.summary, rows: sync.rows, push: sync.push, full: sync.full, close: sync.close };
       const handler = handlers[action];
       if (!handler) throw new ApiError(404, "no_sync_route", "未知的同步接口：" + action);
       sendJson(res, 200, handler(body));

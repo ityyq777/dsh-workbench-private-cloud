@@ -60,7 +60,7 @@ export function dashboardHtml(config) {
     "</section>",
     '<section class="grid" id="stats" hidden>',
     '<div class="card"><h2>存储用量</h2><div id="usage"></div></div>',
-    '<div class="card"><h2>同步活动</h2><div id="changes"></div></div>',
+    '<div class="card"><h2>数据概览</h2><div id="changes"></div></div>',
     '<div class="card wide"><h2>设备</h2><div id="devices"></div></div>',
     '<div class="card wide"><h2>数据表</h2><div id="tables"></div></div>',
     '<div class="card wide"><h2>当前同步会话</h2><div id="session"></div></div>',
@@ -169,24 +169,20 @@ const SCRIPT = `
     usage.appendChild(kv("文件数", String(u.blob_count || 0)));
     usage.appendChild(kv("业务引用", String(u.file_refs || 0)));
     usage.appendChild(kv("单文件上限", bytes(u.max_file_bytes)));
-    var c = d.changes, ch = document.getElementById("changes"); ch.textContent = "";
-    ch.appendChild(kv("变更总数", String(c.total)));
-    ch.appendChild(kv("序号范围", c.total ? (c.min_seq + " ~ " + c.max_seq) : "—"));
-    ch.appendChild(kv("全量重置", String(c.resets)));
-    var names = {}; d.devices.forEach(function(x){ names[x.id] = x.name || x.id; });
-    var devs = c.by_device.slice(0, 5); devs.forEach(function(x){ ch.appendChild(kv(names[x.device_id] || x.device_id, String(x.changes))); });
+    var t = d.totals || { rows: 0, deleted: 0 }, ch = document.getElementById("changes"); ch.textContent = "";
+    ch.appendChild(kv("业务行总数", String(t.rows)));
+    ch.appendChild(kv("其中墓碑", String(t.deleted)));
+    ch.appendChild(kv("涉及表数", String(d.tables.length)));
+    ch.appendChild(kv("设备数", String(d.devices.length)));
     document.getElementById("devices").replaceChildren(table([
       { label: "设备", get: function(r){ return r.name || "未命名设备"; } },
       { label: "设备 ID", get: function(r){ return r.id; } },
-      { label: "最后同步", get: function(r){ return ago(r.last_sync_at); } },
-      { label: "变更", num: true, get: function(r){ return String(r.changes); } }
+      { label: "最后同步", get: function(r){ return ago(r.last_sync_at); } }
     ], d.devices));
     document.getElementById("tables").replaceChildren(table([
       { label: "表名", get: function(r){ return r.table; } },
       { label: "行数", num: true, get: function(r){ return String(r.rows); } },
       { label: "墓碑", num: true, get: function(r){ return String(r.deleted); } },
-      { label: "版本", num: true, get: function(r){ return r.mode === "row" ? "—" : String(r.version); } },
-      { label: "模式", get: function(r){ return r.mode; } },
       { label: "最后更新", get: function(r){ return when(r.updated_at); } }
     ], d.tables));
     var box = document.getElementById("session"); box.textContent = "";

@@ -21,8 +21,7 @@ async function seed(app) {
     body: {
       session_id: session.session_id,
       device_id: "clear-a",
-      client_epoch: "epoch-clear",
-      changes: [{ table_name: "note", row_id: "n1", client_seq: 1, op: "upsert", updated_at: 1000, payload: { id: "n1", title: "待清空", updated_at: 1000 } }],
+      changes: [{ table_name: "note", row_id: "n1", op: "upsert", updated_at: 1000, payload: { id: "n1", title: "待清空", updated_at: 1000 } }],
     },
   });
   assert.equal(push.status, 200);
@@ -48,7 +47,7 @@ test("确认词不对时拒绝清空", async () => {
     assert.equal(res.json.code, "confirm_required");
     assert.equal(res.json.confirm, "清空云端数据");
     const stats = await call(app.base, "GET", "/v1/stats");
-    assert.equal(stats.json.changes.total, 1);
+    assert.equal(stats.json.totals.rows, 1);
   });
 });
 
@@ -58,7 +57,7 @@ test("未带密钥不能清空", async () => {
     const res = await call(app.base, "POST", "/v1/admin/clear", { body: { confirm: "清空云端数据" }, token: null });
     assert.equal(res.status, 401);
     const stats = await call(app.base, "GET", "/v1/stats");
-    assert.equal(stats.json.changes.total, 1);
+    assert.equal(stats.json.totals.rows, 1);
   });
 });
 
@@ -71,20 +70,20 @@ test("清空后业务数据、设备与文件都归零，实例身份保留", as
     const res = await call(app.base, "POST", "/v1/admin/clear", { body: { confirm: "清空云端数据" } });
     assert.equal(res.status, 200);
     assert.equal(res.json.ok, true);
-    assert.ok(res.json.rows >= 3, "至少清掉设备、变更与行状态");
+    assert.ok(res.json.rows >= 2, "至少清掉设备与行状态");
     assert.equal(res.json.blobs, 1);
 
     const stats = await call(app.base, "GET", "/v1/stats");
-    assert.equal(stats.json.changes.total, 0);
+    assert.equal(stats.json.totals.rows, 0);
     assert.equal(stats.json.tables.length, 0);
     assert.equal(stats.json.devices.length, 0);
     assert.equal(stats.json.session, null);
     assert.equal(stats.json.usage.blob_count, 0);
 
-    // 文件目录被删空；实例身份、清空时间与数据代次留在 meta。
+    // 文件目录被删空；实例身份与清空时间留在 meta。
     assert.deepEqual(readdirSync(path.join(app.dir, "blobs")), []);
     assert.equal(app.db.prepare("SELECT v FROM meta WHERE k = 'instance_id'").get().v, instanceId);
-    assert.deepEqual(metaKeys(app.db), ["data_epoch", "instance_id", "last_clear_at"]);
+    assert.deepEqual(metaKeys(app.db), ["instance_id", "last_clear_at"]);
     assert.ok(app.db.prepare("SELECT 1 FROM blobs WHERE sha256 = ?").get(sha) === undefined);
 
     // 清空后健康检查照常，设备可以重新打开同步会话。
@@ -93,25 +92,25 @@ test("清空后业务数据、设备与文件都归零，实例身份保留", as
     assert.equal(health.json.ok, true);
     const again = await openSession(app.base, "clear-b");
     assert.ok(again.session_id);
-    // 打开会话要回传数据代次，宿主据它判断「云端被清空过」并重建本机同步位点。
-    assert.equal(typeof again.data_epoch, "string");
-    assert.ok(again.data_epoch.length > 0);
+    // 清空后云端是空的，宿主下一轮对比摘要就会把本机数据整套补回来（协议 v3 不再需要代次）。
+    const empty = await call(app.base, "POST", "/v1/sync/summary", { body: { session_id: again.session_id, table: "note" } });
+    assert.equal(empty.json.count, 0);
   });
 });
 
 test("重复清空是幂等的", async () => {
   await withApp(async (app) => {
     const body = { confirm: "清空云端数据" };
-    const before = await openSession(app.base, "clear-c");
+    await openSession(app.base, "clear-c");
     const first = await call(app.base, "POST", "/v1/admin/clear", { body });
     assert.equal(first.status, 200);
     const second = await call(app.base, "POST", "/v1/admin/clear", { body });
     assert.equal(second.status, 200);
     assert.equal(second.json.rows, 0);
     assert.equal(second.json.blobs, 0);
-    // 每次清空都要换新的数据代次：宿主靠它区分「同一个云端被清空」与「换了云端」。
+    // 重复清空仍然幂等：行状态与会话都不会残留。
     const after = await openSession(app.base, "clear-d");
-    assert.equal(typeof before.data_epoch, "string");
-    assert.notEqual(after.data_epoch, before.data_epoch);
+    const summary = await call(app.base, "POST", "/v1/sync/summary", { body: { session_id: after.session_id, table: "note" } });
+    assert.equal(summary.json.count, 0);
   });
 });

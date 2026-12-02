@@ -45,10 +45,9 @@ test("/v1/stats 汇总设备、数据表与变更", async () => {
       body: {
         session_id: session.session_id,
         device_id: "stats-a",
-        client_epoch: "e1",
         changes: [
-          { table_name: "note", row_id: "n1", client_seq: 1, op: "upsert", updated_at: 1000, payload: { id: "n1", title: "甲", updated_at: 1000 } },
-          { table_name: "note", row_id: "n2", client_seq: 2, op: "upsert", updated_at: 1001, payload: { id: "n2", title: "乙", updated_at: 1001 } },
+          { table_name: "note", row_id: "n1", op: "upsert", updated_at: 1000, payload: { id: "n1", title: "甲", updated_at: 1000 } },
+          { table_name: "note", row_id: "n2", op: "upsert", updated_at: 1001, payload: { id: "n2", title: "乙", updated_at: 1001 } },
         ],
       },
     });
@@ -56,18 +55,17 @@ test("/v1/stats 汇总设备、数据表与变更", async () => {
     const res = await call(app.base, "GET", "/v1/stats", { token: SECRET });
     assert.equal(res.status, 200);
     const d = res.json;
-    assert.equal(d.server.protocol, 2);
+    assert.equal(d.server.protocol, 3);
     assert.ok(d.server.uptime_s >= 0);
     assert.equal(d.devices.length, 1);
     assert.equal(d.devices[0].id, "stats-a");
     assert.equal(d.devices[0].name, "统计设备");
-    assert.equal(d.devices[0].changes, 2);
     const note = d.tables.find((t) => t.table === "note");
     assert.ok(note, "应当出现 note 表");
     assert.equal(note.rows, 2);
     assert.equal(note.deleted, 0);
-    assert.equal(d.changes.total, 2);
-    assert.equal(d.changes.max_seq, 2);
+    assert.equal(d.totals.rows, 2);
+    assert.equal(d.totals.deleted, 0);
     assert.equal(d.session.device_id, "stats-a");
     assert.equal(d.session.active, true);
     assert.equal(d.usage.quota_bytes > 0, true);

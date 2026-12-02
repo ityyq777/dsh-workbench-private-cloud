@@ -1,14 +1,16 @@
-// 同步协议 v2：与共享云端 dsh-workbench-cloud 的 SyncService 行为逐条对齐。
-// 单用户模型：所有表不再带 user_id，只有一份“主人”数据。
+// 同步协议 v3：当前状态对比。与共享云端 dsh-workbench-cloud 的 SyncService 行为逐条对齐。
+// 单用户模型：所有表不带 user_id，只有一份「主人」数据。
+// 没有变更日志、没有游标、没有表版本：客户端拉行摘要自行比对，服务端只按 updated_at 做 LWW 合并。
 import { ApiError, badRequest } from "./http.js";
-import { canonical, canonicalSize, newId } from "./util.js";
-import { ensureMeta } from "./db.js";
+import { canonical, newId } from "./util.js";
 
+const PROTOCOL = 3;
 const TABLE_RE = /^[a-z][a-z0-9_]{1,63}$/;
 const MAX_PUSH_ITEMS = 500;
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
-const MAX_PULL_LIMIT = 1000;
-const MAX_SNAPSHOT_ROWS = 20000;
+const MAX_SUMMARY_LIMIT = 5000;
+const DEFAULT_SUMMARY_LIMIT = 2000;
+const MAX_ROW_IDS = 500;
 const MAX_FULL_ROWS = 50000;
 const MAX_FULL_BYTES = 16 * 1024 * 1024;
 
@@ -31,13 +33,17 @@ function intOf(body, field) {
   return value;
 }
 
+function parsePayload(row) {
+  if (!row) return null;
+  try {
+    return JSON.parse(row.payload);
+  } catch {
+    return null;
+  }
+}
+
 export function createSync({ db, config, now = () => Date.now(), applyFileRef = () => {} }) {
   const ttlMs = Math.max(10_000, Math.min(config.sessionTtlMs, 600_000));
-
-  function tableState(table) {
-    const row = db.prepare("SELECT version, mode FROM sync_table_state WHERE table_name=?").get(table);
-    return row ? { version: Number(row.version), mode: row.mode === "tree" ? "tree" : "row" } : { version: 0, mode: "row" };
-  }
 
   function session() {
     return db.prepare("SELECT session_id, device_id, expires_at FROM sync_sessions WHERE id=1").get();
@@ -71,7 +77,7 @@ export function createSync({ db, config, now = () => Date.now(), applyFileRef = 
 
   /** 打开同步会话；同设备允许重开，换设备则返回 409 sync_locked。 */
   function open(body) {
-    if (Number(body.protocol) !== 2) throw new ApiError(426, "protocol_required", "需要协议 v2");
+    if (Number(body.protocol) !== PROTOCOL) throw new ApiError(426, "protocol_required", "需要协议 v" + PROTOCOL);
     const deviceId = textOf(body, "device_id");
     if (!deviceId || deviceId.length > 200) throw badRequest("invalid_device", "device_id 必填且不超过 200 字符");
     const deviceName = textOf(body, "device_name");
@@ -94,13 +100,8 @@ export function createSync({ db, config, now = () => Date.now(), applyFileRef = 
         "INSERT INTO devices(id,name,last_sync_at,cursors) VALUES(?,?,NULL,'{}') " +
           "ON CONFLICT(id) DO UPDATE SET name=COALESCE(excluded.name, devices.name)",
       ).run(deviceId, deviceName);
-      const tables = {};
-      for (const row of db.prepare("SELECT table_name, version, mode FROM sync_table_state ORDER BY table_name").all()) {
-        tables[String(row.table_name)] = { version: Number(row.version), mode: row.mode === "tree" ? "tree" : "row" };
-      }
-      const dataEpoch = ensureMeta(db, "data_epoch", () => newId());
       db.exec("COMMIT");
-      return { ok: true, session_id: sessionId, server_time: ts, expires_at: expiresAt, tables, data_epoch: dataEpoch };
+      return { ok: true, session_id: sessionId, server_time: ts, expires_at: expiresAt };
     } catch (e) {
       try {
         db.exec("ROLLBACK");
@@ -111,33 +112,77 @@ export function createSync({ db, config, now = () => Date.now(), applyFileRef = 
     }
   }
 
+  /**
+   * 行摘要：只回 (id, deleted, updated_at)，供客户端与本地摘要逐行比对。
+   * 按 row_id 升序做游标分页（after 为上一页最后一行的 id），不用 offset，翻页期间新增行不会漏。
+   */
+  function summary(body) {
+    requireSessionBody(body);
+    const table = assertTable(textOf(body, "table"));
+    const after = textOf(body, "after");
+    const rawLimit = intOf(body, "limit");
+    const limit = rawLimit === null ? DEFAULT_SUMMARY_LIMIT : Math.min(Math.max(rawLimit, 1), MAX_SUMMARY_LIMIT);
+    const rows = after
+      ? db
+          .prepare("SELECT row_id, deleted, updated_at FROM row_states WHERE table_name=? AND row_id>? ORDER BY row_id ASC LIMIT ?")
+          .all(table, after, limit + 1)
+      : db
+          .prepare("SELECT row_id, deleted, updated_at FROM row_states WHERE table_name=? ORDER BY row_id ASC LIMIT ?")
+          .all(table, limit + 1);
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    return {
+      ok: true,
+      table,
+      rows: page.map((row) => ({ id: row.row_id, deleted: Number(row.deleted) === 1, updated_at: Number(row.updated_at) })),
+      next: page.length ? page[page.length - 1].row_id : null,
+      has_more: hasMore,
+      count: page.length,
+      server_time: now(),
+    };
+  }
+
+  /** 按 id 批量取完整 payload；缺失的 id 直接省略。 */
+  function rows(body) {
+    requireSessionBody(body);
+    const table = assertTable(textOf(body, "table"));
+    const ids = body.ids;
+    if (!Array.isArray(ids) || ids.length === 0) throw badRequest("invalid_ids", "ids 必须是非空数组");
+    if (ids.length > MAX_ROW_IDS) throw new ApiError(413, "too_many_ids", "单批 id 过多");
+    const out = [];
+    const stmt = db.prepare("SELECT payload FROM row_states WHERE table_name=? AND row_id=?");
+    for (const raw of ids) {
+      const id = typeof raw === "string" ? raw : "";
+      if (!id) continue;
+      const payload = parsePayload(stmt.get(table, id));
+      if (payload) out.push(payload);
+    }
+    return { ok: true, table, rows: out, server_time: now() };
+  }
+
+  /**
+   * 推送本地较新的行：按 updated_at 做 LWW。
+   * 幂等——同一行重复推不会写脏数据，所以不需要 client_seq 去重。
+   */
   function push(body) {
-    const { sessionId, deviceId } = requireSessionBody(body);
-    const epoch = textOf(body, "client_epoch");
-    if (!epoch) throw badRequest("epoch_required", "client_epoch 必填");
+    requireSessionBody(body);
     const changes = body.changes;
     if (!Array.isArray(changes)) throw badRequest("invalid_changes", "changes 必须是数组");
     if (changes.length > MAX_PUSH_ITEMS) throw new ApiError(413, "too_many_changes", "单批变更过多");
-    touch(sessionId);
 
     const results = [];
     const accepted = [];
-    let acceptedUpTo = 0;
+    const selectCurrent = db.prepare("SELECT payload, updated_at FROM row_states WHERE table_name=? AND row_id=?");
     for (const raw of changes) {
       const item = raw && typeof raw === "object" ? raw : {};
-      const clientSeq = intOf(item, "client_seq");
       const table = typeof item.table_name === "string" ? item.table_name : null;
       const rowId = typeof item.row_id === "string" ? item.row_id : null;
       const op = typeof item.op === "string" ? item.op : null;
       const updatedAt = intOf(item, "updated_at");
       const payload = item.payload;
-      const reject = (message) => results.push({ client_seq: clientSeq ?? 0, table_name: table, row_id: rowId, status: "invalid", error: message, current: null });
+      const reject = (message) =>
+        results.push({ table_name: table, row_id: rowId, status: "invalid", error: message, current: null });
 
-      if (clientSeq === null || clientSeq < 1) {
-        reject("client_seq 不合法");
-        continue;
-      }
-      acceptedUpTo = Math.max(acceptedUpTo, clientSeq);
       if (!table || !TABLE_RE.test(table)) {
         reject("table_name 不合法");
         continue;
@@ -179,49 +224,36 @@ export function createSync({ db, config, now = () => Date.now(), applyFileRef = 
         continue;
       }
 
-      const dup = db
-        .prepare("SELECT 1 FROM change_log WHERE device_id=? AND client_epoch=? AND client_seq=?")
-        .get(deviceId, epoch, clientSeq);
-      const currentRow = db
-        .prepare("SELECT payload, updated_at FROM row_states WHERE table_name=? AND row_id=?")
-        .get(table, rowId);
-      if (dup) {
-        results.push({ client_seq: clientSeq, table_name: table, row_id: rowId, status: "duplicate", current: parsePayload(currentRow) });
-        continue;
-      }
+      const currentRow = selectCurrent.get(table, rowId);
       if (currentRow) {
         const curUpdated = Number(currentRow.updated_at);
         if (curUpdated > updatedAt) {
-          results.push({ client_seq: clientSeq, table_name: table, row_id: rowId, status: "conflict", current: parsePayload(currentRow) });
+          results.push({ table_name: table, row_id: rowId, status: "stale", current: parsePayload(currentRow) });
           continue;
         }
         if (curUpdated === updatedAt) {
-          const same = canonicalPayload === currentRow.payload;
           results.push({
-            client_seq: clientSeq,
             table_name: table,
             row_id: rowId,
-            status: same ? "equal" : "conflict",
+            status: canonicalPayload === currentRow.payload ? "equal" : "stale",
             current: parsePayload(currentRow),
           });
           continue;
         }
       }
-      accepted.push({ clientSeq, table, rowId, op, payload, canonicalPayload, updatedAt });
-      results.push({ client_seq: clientSeq, table_name: table, row_id: rowId, status: "accepted", current: null });
+      accepted.push({ table, rowId, op, payload, canonicalPayload, updatedAt });
+      results.push({ table_name: table, row_id: rowId, status: "accepted", current: null });
     }
 
     db.exec("BEGIN IMMEDIATE");
     try {
+      const upsert = db.prepare(
+        "INSERT INTO row_states(table_name,row_id,payload,deleted,updated_at) VALUES(?,?,?,?,?) " +
+          "ON CONFLICT(table_name,row_id) DO UPDATE SET payload=excluded.payload, deleted=excluded.deleted, updated_at=excluded.updated_at",
+      );
       for (const item of accepted) {
         const deleted = item.payload.deleted_at !== undefined && item.payload.deleted_at !== null;
-        db.prepare(
-          "INSERT INTO row_states(table_name,row_id,payload,deleted,updated_at) VALUES(?,?,?,?,?) " +
-            "ON CONFLICT(table_name,row_id) DO UPDATE SET payload=excluded.payload, deleted=excluded.deleted, updated_at=excluded.updated_at",
-        ).run(item.table, item.rowId, item.canonicalPayload, deleted ? 1 : 0, item.updatedAt);
-        db.prepare(
-          "INSERT INTO change_log(device_id,client_epoch,client_seq,table_name,row_id,op,payload,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-        ).run(deviceId, epoch, item.clientSeq, item.table, item.rowId, item.op, item.canonicalPayload, item.updatedAt);
+        upsert.run(item.table, item.rowId, item.canonicalPayload, deleted ? 1 : 0, item.updatedAt);
         applyFileRef(item.table, item.op, item.payload, item.updatedAt);
       }
       db.exec("COMMIT");
@@ -233,143 +265,42 @@ export function createSync({ db, config, now = () => Date.now(), applyFileRef = 
       }
       throw e;
     }
-    return { ok: true, accepted_up_to: acceptedUpTo, results, server_time: now() };
+    return { ok: true, accepted: accepted.length, results, server_time: now() };
   }
 
-  function pull(body) {
-    const { sessionId, deviceId } = requireSessionBody(body);
-    touch(sessionId);
-    const cursors = {};
-    if (body.cursors && typeof body.cursors === "object" && !Array.isArray(body.cursors)) {
-      for (const [table, value] of Object.entries(body.cursors)) {
-        if (!TABLE_RE.test(table)) continue;
-        if (typeof value === "number" && Number.isInteger(value) && value >= 0) cursors[table] = value;
-      }
-    }
-    const rawLimit = intOf(body, "limit");
-    const limit = rawLimit === null ? 200 : Math.max(1, Math.min(MAX_PULL_LIMIT, rawLimit));
-
-    const merged = [];
-    const stmt = db.prepare(
-      "SELECT server_seq, device_id, client_epoch, table_name, row_id, op, payload, updated_at " +
-        "FROM change_log WHERE table_name=? AND server_seq>? ORDER BY server_seq ASC LIMIT ?",
-    );
-    for (const [table, cursor] of Object.entries(cursors)) {
-      for (const row of stmt.all(table, cursor, limit + 1)) {
-        merged.push({
-          server_seq: Number(row.server_seq),
-          device_id: row.device_id,
-          client_epoch: row.client_epoch,
-          table_name: row.table_name,
-          row_id: row.row_id,
-          op: row.op,
-          payload: row.payload === null ? null : JSON.parse(row.payload),
-          updated_at: Number(row.updated_at),
-        });
-      }
-    }
-    merged.sort((a, b) => a.server_seq - b.server_seq);
-    const entries = merged.slice(0, limit);
-    const nextCursors = { ...cursors };
-    for (const entry of entries) {
-      nextCursors[entry.table_name] = Math.max(nextCursors[entry.table_name] ?? 0, entry.server_seq);
-    }
-    let hasMore = merged.length > entries.length;
-    if (!hasMore) {
-      const moreStmt = db.prepare("SELECT 1 FROM change_log WHERE table_name=? AND server_seq>? LIMIT 1");
-      for (const table of Object.keys(cursors)) {
-        if (moreStmt.get(table, nextCursors[table] ?? 0)) {
-          hasMore = true;
-          break;
-        }
-      }
-    }
-    const min = db.prepare("SELECT MIN(server_seq) AS m FROM change_log").get();
-    return {
-      ok: true,
-      entries,
-      next_cursors: nextCursors,
-      has_more: hasMore,
-      min_seq: min && min.m !== null ? Number(min.m) : 0,
-      server_time: now(),
-    };
-  }
-
-  function snapshot(body) {
-    const { sessionId, deviceId } = requireSessionBody(body);
-    touch(sessionId);
-    const table = assertTable(body.table ?? body.table_name);
-    const rows = db
-      .prepare("SELECT payload FROM row_states WHERE table_name=? ORDER BY row_id ASC LIMIT ?")
-      .all(table, MAX_SNAPSHOT_ROWS + 1);
-    if (rows.length > MAX_SNAPSHOT_ROWS) throw new ApiError(413, "snapshot_too_large", "快照过大，请缩小表或分批");
-    const state = tableState(table);
-    const cursor = db.prepare("SELECT MAX(server_seq) AS m FROM change_log WHERE table_name=?").get(table);
-    return {
-      ok: true,
-      table_name: table,
-      rows: rows.map((row) => JSON.parse(row.payload)),
-      cursor: cursor && cursor.m !== null ? Number(cursor.m) : 0,
-      version: state.version,
-      mode: state.mode,
-      server_time: now(),
-    };
-  }
-
+  /** 整表覆盖（树形表用）：事务内清空该表再批量插入，没有版本校验。 */
   function full(body) {
-    const { sessionId, deviceId } = requireSessionBody(body);
-    touch(sessionId);
-    const table = assertTable(body.table ?? body.table_name);
-    const baseVersion = intOf(body, "base_version");
-    if (baseVersion === null || baseVersion < 0) throw badRequest("invalid_base_version", "base_version 必须是非负整数");
-    const rawRows = body.rows;
-    if (!Array.isArray(rawRows)) throw badRequest("invalid_rows", "rows 必须是数组");
-    if (rawRows.length > MAX_FULL_ROWS) throw new ApiError(413, "full_too_large", "整表行数过多");
-
-    const rows = [];
+    requireSessionBody(body);
+    const table = assertTable(textOf(body, "table"));
+    const inputs = body.rows;
+    if (!Array.isArray(inputs)) throw badRequest("invalid_rows", "rows 必须是数组");
+    if (inputs.length > MAX_FULL_ROWS) throw new ApiError(413, "too_many_rows", "行数超过上限");
+    const prepared = [];
     const seen = new Set();
     let bytes = 0;
-    for (const raw of rawRows) {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw badRequest("invalid_row", "每一行必须是对象");
-      const id = typeof raw.id === "string" ? raw.id : null;
-      const updatedAt = intOf(raw, "updated_at");
-      if (!id || id.length > 200 || seen.has(id)) throw badRequest("invalid_row", "行 id 非法或重复");
-      if (updatedAt === null) throw badRequest("invalid_row", "行 updated_at 非法");
-      seen.add(id);
-      const payload = canonical(raw);
-      bytes += Buffer.byteLength(payload, "utf8");
-      if (bytes > MAX_FULL_BYTES) throw new ApiError(413, "full_too_large", "整表体积过大");
-      const deleted = raw.deleted_at !== undefined && raw.deleted_at !== null;
-      rows.push({ id, payload, deleted, updatedAt });
+    for (const raw of inputs) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw badRequest("invalid_row", "每一行都必须是对象");
+      const rowId = String(raw.id ?? "").trim();
+      if (!rowId) throw badRequest("invalid_row", "行缺少 id");
+      if (seen.has(rowId)) throw badRequest("duplicate_row", "行 id 重复：" + rowId);
+      seen.add(rowId);
+      const updatedAt = Number(raw.updated_at);
+      if (!Number.isInteger(updatedAt)) throw badRequest("invalid_row", "行缺少 updated_at：" + rowId);
+      const canonicalPayload = canonical(raw);
+      bytes += Buffer.byteLength(canonicalPayload, "utf8");
+      if (bytes > MAX_FULL_BYTES) throw new ApiError(413, "payload_too_large", "整表数据超过上限");
+      prepared.push({ rowId, canonicalPayload, updatedAt, deleted: raw.deleted_at !== undefined && raw.deleted_at !== null });
     }
 
-    const ts = now();
-    const state = tableState(table);
-    if (state.version !== baseVersion) {
-      throw new ApiError(409, "version_conflict", "表版本已变化", { version: state.version });
-    }
     db.exec("BEGIN IMMEDIATE");
     try {
       db.prepare("DELETE FROM row_states WHERE table_name=?").run(table);
       const insert = db.prepare("INSERT INTO row_states(table_name,row_id,payload,deleted,updated_at) VALUES(?,?,?,?,?)");
-      for (const row of rows) insert.run(table, row.id, row.payload, row.deleted ? 1 : 0, row.updatedAt);
-      const nextVersion = state.version + 1;
-      db.prepare(
-        "INSERT INTO sync_table_state(table_name,version,mode,updated_at) VALUES(?,?,'tree',?) " +
-          "ON CONFLICT(table_name) DO UPDATE SET version=excluded.version, mode=excluded.mode, updated_at=excluded.updated_at",
-      ).run(table, nextVersion, ts);
-      db.prepare(
-        "INSERT INTO change_log(device_id,client_epoch,client_seq,table_name,row_id,op,payload,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-      ).run(deviceId, "reset-" + newId(), 0, table, "*", "reset", canonical({ version: nextVersion }), ts);
-      const cursor = db.prepare("SELECT MAX(server_seq) AS m FROM change_log WHERE table_name=?").get(table);
+      for (const item of prepared) {
+        insert.run(table, item.rowId, item.canonicalPayload, item.deleted ? 1 : 0, item.updatedAt);
+        applyFileRef(table, "upsert", JSON.parse(item.canonicalPayload), item.updatedAt);
+      }
       db.exec("COMMIT");
-      return {
-        ok: true,
-        table_name: table,
-        version: nextVersion,
-        cursor: cursor && cursor.m !== null ? Number(cursor.m) : 0,
-        server_time: ts,
-      };
     } catch (e) {
       try {
         db.exec("ROLLBACK");
@@ -378,27 +309,31 @@ export function createSync({ db, config, now = () => Date.now(), applyFileRef = 
       }
       throw e;
     }
+    return { ok: true, table, count: prepared.length, server_time: now() };
   }
 
+  /** 关闭会话：删除会话记录，成功时记下设备最后同步时间。 */
   function close(body) {
-    const { sessionId, deviceId } = requireSessionBody(body);
-    const success = body.success === true;
-    db.prepare("DELETE FROM sync_sessions WHERE id=1 AND session_id=?").run(sessionId);
-    if (success) {
-      const cursors = {};
-      if (body.cursors && typeof body.cursors === "object" && !Array.isArray(body.cursors)) {
-        for (const [table, value] of Object.entries(body.cursors)) {
-          if (TABLE_RE.test(table) && typeof value === "number" && Number.isInteger(value) && value >= 0) cursors[table] = value;
-        }
+    const sessionId = textOf(body, "session_id");
+    if (!sessionId) throw badRequest("invalid_session", "session_id 必填");
+    const cur = db.prepare("SELECT device_id, session_id FROM sync_sessions WHERE id=1").get();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("DELETE FROM sync_sessions WHERE session_id=?").run(sessionId);
+      if (cur && cur.session_id === sessionId && body.success === true) {
+        db.prepare("UPDATE devices SET last_sync_at=? WHERE id=?").run(now(), cur.device_id);
       }
-      db.prepare("UPDATE devices SET last_sync_at=?, cursors=? WHERE id=?").run(now(), JSON.stringify(cursors), deviceId);
+      db.exec("COMMIT");
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+      throw e;
     }
     return { ok: true };
   }
 
-  return { open, push, pull, snapshot, full, close };
-}
-
-function parsePayload(row) {
-  return row ? JSON.parse(row.payload) : null;
+  return { open, summary, rows, push, full, close };
 }
